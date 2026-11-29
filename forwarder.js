@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 
 const INPUT_FILE = path.join(__dirname, "finput.txt");
+const INPUT_GROUPS_FILE = path.join(__dirname, "input.json");
 const OUTPUT_FILE = path.join(__dirname, "foutput.txt");
 
 function loadLines(file) {
@@ -16,6 +17,30 @@ function matchesSourceId(configuredId, sourceId, chatType) {
   // Supergroups use -100<id> in Bot API; older config may contain -<id>.
   return chatType === "supergroup" && sourceId.startsWith("-100") &&
     configuredId === `-${sourceId.slice(4)}`;
+}
+
+function loadInputGroupIds() {
+  if (!fs.existsSync(INPUT_GROUPS_FILE)) return [];
+  try {
+    const groups = JSON.parse(fs.readFileSync(INPUT_GROUPS_FILE, "utf8"));
+    return Object.values(groups)
+      .map((group) => String(group?.ID ?? "").trim())
+      .filter((id) => /^-?\d+$/.test(id));
+  } catch (_) {
+    return [];
+  }
+}
+
+function isConfiguredGroup(sourceId, chatType) {
+  if (!sourceId || (chatType !== "group" && chatType !== "supergroup")) return false;
+  try {
+    const configuredIds = loadLines(INPUT_FILE)
+      .filter((id) => id && !id.startsWith("#") && /^-?\d+$/.test(id))
+      .concat(loadInputGroupIds());
+    return configuredIds.some((id) => matchesSourceId(id, sourceId, chatType));
+  } catch (_) {
+    return false;
+  }
 }
 
 function vietnamTimeForMessage(message) {
@@ -45,6 +70,9 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
     const message = ctx.message;
     const sourceId = ctx.chat?.id?.toString();
     const senderId = ctx.from?.id;
+    const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+
+    if (!isGroup || !isConfiguredGroup(sourceId, ctx.chat.type)) return;
 
     const resetCommand = message?.text?.match(/^\/reset(?:@([\w]+))?\s*$/i);
     if (resetCommand && (!resetCommand[1] ||
@@ -52,9 +80,7 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
       if ((ctx.chat?.type === "group" || ctx.chat?.type === "supergroup") &&
           sourceId && senderId && !ctx.from?.is_bot) {
         try {
-          const configured = loadLines(INPUT_FILE).some((id) =>
-            id && !id.startsWith("#") && matchesSourceId(id, sourceId, ctx.chat.type));
-          if (configured) {
+          if (isConfiguredGroup(sourceId, ctx.chat.type)) {
             const period = vietnamCounterPeriod(message);
             const counterKey = period.endsWith("T00:00")
               ? sourceId : `${sourceId}@${period.slice(-5)}`;
@@ -66,6 +92,9 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
       }
       return;
     }
+
+    // Unsupported commands, including /start and /help, are not forwarded or counted.
+    if (/^\/\w+(?:@[\w]+)?(?:\s|$)/.test(message?.text || "")) return;
 
     // Text-only forwarding. Media captions and messages without a sender are ignored.
     if (message?.text && sourceId && senderId && senderId !== ctx.botInfo?.id) {
@@ -132,4 +161,4 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
   };
 }
 
-module.exports = { createForwardMiddleware };
+module.exports = { createForwardMiddleware, isConfiguredGroup };

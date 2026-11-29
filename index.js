@@ -1,13 +1,12 @@
 require("dotenv").config();
 const { Telegraf } = require("telegraf");
-const { TelegramClient } = require("telegram");
-const { StringSession } = require("telegram/sessions");
-const { NewMessage } = require("telegram/events");
-const input = require("input");
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const { createForwardMiddleware } = require("./forwarder");
+const { createCounter } = require("./counter");
+const { startUserbot } = require("./userbot");
+const { registerShutdownHandlers } = require("./shutdown");
 
 const pino = require("pino");
 
@@ -848,80 +847,8 @@ function processMessage(text) {
 }
 
 // ─── Telegraf Bot Commands ────────────────────────────────────────
-function vietnamDateForMessage(message) {
-  const timestamp = Number.isFinite(message.date) ? message.date * 1000 : Date.now();
-  return new Date(timestamp + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
-}
-
-function loadCounterState() {
-  if (!fs.existsSync(COUNTER_FILE)) return { days: {} };
-  const state = JSON.parse(fs.readFileSync(COUNTER_FILE, "utf8"));
-  if (state.days && typeof state.days === "object") return state;
-  // Preserve counts written by the previous single-day format.
-  return { days: state.date ? { [state.date]: state.counts || {} } : {} };
-}
-
-let countReplyQueue = Promise.resolve();
-function queueCountReply(ctx, sourceId) {
-  if (ctx.from?.is_bot) return;
-  const messageId = ctx.message.message_id;
-  const date = vietnamDateForMessage(ctx.message);
-
-  // Serialize replies so a slow send cannot reorder following count replies.
-  countReplyQueue = countReplyQueue.then(async () => {
-    const state = loadCounterState();
-    const counts = state.days[date] || {};
-    const count = (counts[sourceId] || 0) + 1;
-    counts[sourceId] = count;
-    state.days[date] = counts;
-
-    const tempFile = `${COUNTER_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(state));
-    fs.renameSync(tempFile, COUNTER_FILE);
-    await ctx.reply(String(count));
-    log("📤 [Counter]", `Sent ${count} after msg ${messageId} in ${sourceId} (${date})`);
-  }).catch((err) => {
-    logError("❌ [Counter]", `Failed to count/reply to msg ${messageId} in ${sourceId}:`, err.message);
-  });
-}
-
-function queueCountReset(ctx, sourceId) {
-  const date = vietnamDateForMessage(ctx.message);
-  countReplyQueue = countReplyQueue.then(async () => {
-    const state = loadCounterState();
-    const counts = state.days[date] || {};
-    counts[sourceId] = 1;
-    state.days[date] = counts;
-
-    const tempFile = `${COUNTER_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(state));
-    fs.renameSync(tempFile, COUNTER_FILE);
-    await ctx.reply("1");
-    log("📤 [Counter]", `Reset ${sourceId} (${date})`);
-  }).catch((err) => {
-    logError("❌ [Counter]", `Failed to reset ${sourceId}:`, err.message);
-  });
-}
-
+const { queueCountReply, queueCountReset } = createCounter(COUNTER_FILE, log, logError);
 bot.use(createForwardMiddleware(bot.telegram, ALLOWED_FORWARD_FROM, log, logError, queueCountReply, queueCountReset));
-
-bot.start((ctx) => {
-  ctx.reply(
-    "👋 Xin chào! Bot tự động đọc tin vượt chuẩn và thay 'lo' → 'b'.\n" +
-    "Bot đang chạy ở chế độ tự động."
-  );
-});
-
-bot.help((ctx) => {
-  ctx.reply(
-    "📖 Bot tự động:\n" +
-    "• Đọc tin từ bot vượt chuẩn trong group\n" +
-    "• Thay 'lo' → 'b'\n" +
-    "• Gửi kết quả về tất cả group trong output.txt\n" +
-    "• Dùng /reset trong group để bắt đầu lại bộ đếm từ 1\n\n" +
-    "Bạn cũng có thể forward tin nhắn trực tiếp cho bot."
-  );
-});
 
 // Handle text — groups directly, DMs only if forwarded from allowed users
 bot.on("text", async (ctx) => {
@@ -988,112 +915,18 @@ bot.on("text", async (ctx) => {
   }
 });
 
-// ─── GramJS Userbot (auto-read from group) ────────────────────────
-async function startUserbot() {
-  const session = new StringSession(SESSION_STRING);
-  const client = new TelegramClient(session, API_ID, API_HASH, {
-    connectionRetries: Infinity,
-    retryDelay: 3000,
-    autoReconnect: true,
-    timeout: 30,
-    useWSS: false,
-  });
-
-  log("🔑 [Userbot]", "Logging in to Telegram user account...");
-  await client.start({
-    phoneNumber: async () => await input.text("📱 Enter your phone number: "),
-    password: async () => await input.text("🔒 Enter 2FA password (if any): "),
-    phoneCode: async () => await input.text("📟 Enter the code you received: "),
-    onError: (err) => logError("❌ [Userbot]", "Login error:", err),
-  });
-
-  log("✅ [Userbot]", "Logged in successfully!");
-
-  // Store client reference globally for crash notification system
-  _userbotClient = client;
-
-  // Listen for new messages
-  client.addEventHandler(async (event) => {
-    try {
-      const message = event.message;
-      if (!message || !message.text) return;
-
-      const senderId = message.senderId?.toString();
-      const chatId = message.chatId || message.peerId;
-
-      if (senderId !== TARGET_BOT_ID.toString()) return;
-
-      // Detect "Cú pháp không hợp lệ" error from bot → notify ERROR_CHAT_ID
-      if (message.text.includes("Cú pháp không hợp lệ")) {
-        log("⚠️  [Userbot]", `Bot reported invalid syntax in chat ${chatId}`);
-        try {
-          await bot.telegram.sendMessage(ERROR_CHAT_ID, "⚠️ Bot báo lỗi cú pháp:\n\n" + message.text);
-        } catch (notifyErr) {
-          logError("❌ [Userbot]", "Failed to notify ERROR_CHAT_ID about syntax error:", notifyErr.message);
-        }
-        return;
-      }
-
-      // Only care about messages with the header
-      if (!message.text.includes(HEADER_PATTERN)) return;
-
-      log("📩 [Userbot]", `Header message detected from bot ${TARGET_BOT_ID} in chat ${chatId} | preview: ${preview(message.text)}`);
-
-      let result = processMessage(message.text);
-      if (!result) return;
-
-      // Replace 'th' → 'hue' (Thừa Thiên Huế shorthand)
-      result = result.replace(/\bth\b/gi, "hue");
-
-      log("⚙️  [Userbot]", `Processed result: ${preview(result)}`);
-
-      // Only reply in allowed chats from output.txt
-      const allowedChats = loadChatIds();
-      const botChatId = Number(chatId); // Convert BigInt from GramJS to Number for Bot API
-      if (!allowedChats.includes(chatId.toString()) && !allowedChats.includes(botChatId.toString())) {
-        log("⛔ [Userbot]", `REJECTED — chat ${chatId} (botId: ${botChatId}) not in output.txt (allowed: [${allowedChats.join(", ")}])`);
-        return;
-      }
-      try {
-        const html = `<pre>${escapeHtml(result)}</pre>`;
-        await bot.telegram.sendMessage(botChatId, html, { parse_mode: "HTML" });
-        log("📤 [Bot via Userbot]", `✅ Replied to msg ${message.id} in chat ${botChatId} | result: ${preview(result)}`);
-      } catch (e) {
-        logError("❌ [Userbot]", `Failed to reply in chat ${chatId}:`, e.message);
-      }
-    } catch (err) {
-      logError("❌ [Userbot]", "Error handling message:", err.message, err.stack);
-    }
-  }, new NewMessage({ fromUsers: [TARGET_BOT_ID] }));
-
-  log("👁️  [Userbot]", `Monitoring for messages from bot ${TARGET_BOT_ID}`);
-
-
-  // Keep-alive: ping Telegram periodically to prevent TIMEOUT
-  setInterval(async () => {
-    try {
-      if (client.connected) {
-        await client.invoke(new (require("telegram/tl").Api.Ping)({ pingId: BigInt(Math.floor(Math.random() * 1e15)) }));
-      } else {
-        log("🔄 [Userbot]", "Reconnecting...");
-        await client.connect();
-        log("✅ [Userbot]", "Reconnected!");
-      }
-    } catch (err) {
-      logError("⚠️  [Userbot]", "Keep-alive/reconnect error:", err.message);
-      try {
-        await client.connect();
-        log("✅ [Userbot]", "Reconnected after keep-alive failure!");
-      } catch (reconnectErr) {
-        logError("❌ [Userbot]", "Reconnect failed:", reconnectErr.message);
-      }
-    }
-  }, 60000); // ping every 60 seconds
-}
-
 // ─── Launch everything ────────────────────────────────────────────
 async function main() {
   loadChatIds();
+
+  try {
+    await bot.telegram.setMyCommands([
+      { command: "reset", description: "Đặt bộ đếm nhóm về 0" },
+    ], { scope: { type: "all_group_chats" } });
+    log("📋 [Boot]", "Registered Telegram command: /reset");
+  } catch (err) {
+    logError("⚠️  [Boot]", "Failed to register Telegram commands:", err.message || err);
+  }
 
   bot.launch();
   log("🤖 [Boot]", "Telegraf bot is running...");
@@ -1114,7 +947,21 @@ async function main() {
 
   if (API_ID && API_HASH) {
     try {
-      await startUserbot();
+      await startUserbot({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        sessionString: SESSION_STRING,
+        targetBotId: TARGET_BOT_ID,
+        errorChatId: ERROR_CHAT_ID,
+        bot,
+        log,
+        logError,
+        preview,
+        processMessage,
+        escapeHtml,
+        loadChatIds,
+        onClientReady: (client) => { _userbotClient = client; },
+      });
     } catch (err) {
       logError("❌ [Boot]", "Userbot failed to start:", err.message);
       log("⚠️  [Boot]", "Bot will still work for forwarded/pasted messages.");
@@ -1126,79 +973,11 @@ async function main() {
 
 main();
 
-// ─── Crash Notification System ───────────────────────────────────
-// Global reference to the GramJS client so crash handlers can send urgent messages
 let _userbotClient = null;
-
-/**
- * Send urgent crash notification to ERROR_CHAT_ID before the process dies.
- * Tries userbot (GramJS) first — more reliable during crashes.
- * Falls back to Telegraf bot API if userbot is unavailable.
- * Waits up to 3 seconds for the message to be delivered.
- */
-async function sendCrashNotification(reason, error) {
-  const timestamp = new Date().toISOString();
-  const errorMsg = error instanceof Error
-    ? `${error.message}\n\n${error.stack || ""}`
-    : String(error || "Unknown error");
-
-  const urgentMessage =
-    `🚨🚨🚨 BOT CRASH — URGENT 🚨🚨🚨\n\n` +
-    `⏰ Time: ${timestamp}\n` +
-    `💀 Reason: ${reason}\n` +
-    `📛 Error: ${errorMsg}\n\n` +
-    `⚠️ Bot is shutting down NOW. Auto-restart should kick in.`;
-
-  const promises = [];
-
-  // Try 1: Send via userbot (GramJS) — works even when Telegraf is dead
-  if (_userbotClient && _userbotClient.connected) {
-    promises.push(
-      _userbotClient.sendMessage(ERROR_CHAT_ID.toString(), { message: urgentMessage })
-        .then(() => log("🚨 [Crash]", "Urgent message sent via userbot"))
-        .catch((e) => logError("❌ [Crash]", "Userbot send failed:", e.message))
-    );
-  }
-
-  // Try 2: Send via Telegraf bot API — backup
-  promises.push(
-    bot.telegram.sendMessage(ERROR_CHAT_ID, urgentMessage)
-      .then(() => log("🚨 [Crash]", "Urgent message sent via Telegraf"))
-      .catch((e) => logError("❌ [Crash]", "Telegraf send failed:", e.message))
-  );
-
-  // Wait up to 3 seconds for at least one message to go through
-  try {
-    await Promise.race([
-      Promise.allSettled(promises),
-      new Promise((resolve) => setTimeout(resolve, 3000)),
-    ]);
-  } catch (_) {
-    // Best effort — don't let notification failure prevent exit
-  }
-}
-
-process.once("SIGINT", async () => {
-  log("⚠️  [SHUTDOWN]", "Received SIGINT — graceful shutdown (no crash notification)");
-  bot.stop("SIGINT");
-  process.exit(0);
-});
-
-process.once("SIGTERM", async () => {
-  log("⚠️  [SHUTDOWN]", "Received SIGTERM — graceful shutdown (no crash notification)");
-  bot.stop("SIGTERM");
-  process.exit(0);
-});
-
-// Catch uncaught errors, send urgent notification, then exit so Render/Docker can auto-restart.
-process.on("uncaughtException", async (err) => {
-  logError("🚨 [CRASH]", "Uncaught exception:", err.message, err.stack);
-  await sendCrashNotification("Uncaught Exception", err);
-  process.exit(1);
-});
-
-process.on("unhandledRejection", async (err) => {
-  logError("🚨 [CRASH]", "Unhandled rejection:", err?.message || err);
-  await sendCrashNotification("Unhandled Promise Rejection", err);
-  process.exit(1);
+registerShutdownHandlers({
+  bot,
+  errorChatId: ERROR_CHAT_ID,
+  getUserbotClient: () => _userbotClient,
+  log,
+  logError,
 });

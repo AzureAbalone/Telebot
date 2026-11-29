@@ -12,7 +12,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # 3. Application code: changes most often → last layers
-COPY index.js forwarder.js input.json ./
+COPY index.js forwarder.js counter.js userbot.js shutdown.js input.json ./
 COPY output.txt finput.txt foutput.txt ./
 RUN mkdir -p /app/state && \
     printf '{"date":"","counts":{}}\n' > /app/state/finput-counts.json && \

@@ -43,6 +43,7 @@
 - Create: `counter.js` — serialized counter persistence and reset confirmation
 - Create: `userbot.js` — extracted GramJS listener with shared whitelist check
 - Create: `shutdown.js` — extracted crash and signal handlers
+- Modify: `Dockerfile` — copy new runtime modules into container
 
 - [x] **Step 1: Persist zero instead of one in `queueCountReset`.**
 
