@@ -72,7 +72,10 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
     const senderId = ctx.from?.id;
     const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
 
-    if (!isGroup || !isConfiguredGroup(sourceId, ctx.chat.type)) return;
+    if (!isGroup) return;
+    // Let header handling inspect output groups; only configured source groups
+    // may reset counters or enter the forwarding/counting path below.
+    if (!isConfiguredGroup(sourceId, ctx.chat.type)) return next();
 
     const resetCommand = message?.text?.match(/^\/reset(?:@([\w]+))?\s*$/i);
     if (resetCommand && (!resetCommand[1] ||
@@ -161,4 +164,4 @@ function createForwardMiddleware(telegram, excludedUserIds, log, logError, onSou
   };
 }
 
-module.exports = { createForwardMiddleware, isConfiguredGroup };
+module.exports = { createForwardMiddleware, isConfiguredGroup, matchesSourceId };

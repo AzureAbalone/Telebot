@@ -2,7 +2,6 @@ const { TelegramClient } = require("telegram");
 const { StringSession } = require("telegram/sessions");
 const { NewMessage } = require("telegram/events");
 const input = require("input");
-const { isConfiguredGroup } = require("./forwarder");
 
 async function startUserbot({
   apiId,
@@ -48,7 +47,6 @@ async function startUserbot({
       const chatId = message.chatId || message.peerId;
 
       if (senderId !== targetBotId.toString()) return;
-      if (!isConfiguredGroup(chatId.toString(), "supergroup")) return;
 
       if (message.text.includes("Cú pháp không hợp lệ")) {
         log("⚠️  [Userbot]", `Bot reported invalid syntax in chat ${chatId}`);

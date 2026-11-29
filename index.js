@@ -3,7 +3,7 @@ const { Telegraf } = require("telegraf");
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
-const { createForwardMiddleware } = require("./forwarder");
+const { createForwardMiddleware, isConfiguredGroup, matchesSourceId } = require("./forwarder");
 const { createCounter } = require("./counter");
 const { startUserbot } = require("./userbot");
 const { registerShutdownHandlers } = require("./shutdown");
@@ -903,6 +903,13 @@ bot.on("text", async (ctx) => {
 
     // Only process messages from the target bot
     if (senderId !== TARGET_BOT_ID) {
+      return;
+    }
+
+    const sourceId = ctx.chat.id.toString();
+    const allowedChats = loadChatIds();
+    const isOutputGroup = allowedChats.some((id) => matchesSourceId(id, sourceId, chatType));
+    if (!isConfiguredGroup(sourceId, chatType) && !isOutputGroup) {
       return;
     }
 

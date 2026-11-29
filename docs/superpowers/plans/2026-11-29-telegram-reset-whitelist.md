@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Restrict group bot behavior to configured groups, make `/reset` reset that group counter to zero, and expose `/reset` in Telegram command suggestions.
+**Goal:** Restrict reset/count/forward to configured source groups while preserving header transformation in `output.txt` groups.
 
-**Architecture:** `forwarder.js` will load the union of group IDs from `finput.txt` and `input.json`, gate group updates before downstream handlers, and keep forwarding/counting routes based on `finput.txt`. `index.js` will apply the same whitelist to userbot replies, persist zero on reset, send a standalone confirmation, and register the single `/reset` command with Telegram during startup.
+**Architecture:** `forwarder.js` loads source IDs from `finput.txt` and `input.json`; only those groups can reset, count, or forward. Other group updates reach `index.js`, where header transformation is limited to source groups and `output.txt` groups. `userbot.js` keeps its existing `output.txt` destination check.
 
 **Tech Stack:** Node.js CommonJS, Telegraf, Telegram Bot API, JSON/text configuration files.
 
@@ -20,9 +20,9 @@
 
   Read numeric IDs from `input.json` object entries and reuse `matchesSourceId` for supergroup ID aliases. Keep `finput.txt` loading as the forwarding source list.
 
-- [x] **Step 2: Stop all group processing for groups absent from both config files.**
+- [x] **Step 2: Stop reset/count/forward for groups absent from both source config files.**
 
-  At middleware entry, return without calling `next()` for private chats and groups absent from both config files. Only configured group/supergroup updates continue to command and message handlers.
+  Ignore private chats. Pass unconfigured group updates to the main bot handler so it can still process target-bot headers in `output.txt` groups; skip source counting, forwarding, and reset.
 
 - [x] **Step 3: Apply the same whitelist to `/reset`.**
 
@@ -32,9 +32,9 @@
 
   Return early for slash commands other than the accepted `/reset` form so `/start` and `/help` cannot enter forwarding or counting.
 
-- [x] **Step 5: Apply the whitelist to GramJS userbot replies.**
+- [x] **Step 5: Preserve the GramJS userbot destination check.**
 
-  Export the shared group check and require both the shared whitelist and `output.txt` destination membership before sending processed results from the userbot.
+  Keep `output.txt` destination membership as the userbot header-output condition. Do not add a source-group restriction to this flow.
 
 ### Task 2: Correct reset semantics and command registration
 
@@ -72,7 +72,7 @@
 
 - [x] **Step 2: Exercise middleware with mocked Telegram contexts.**
 
-  Verify an unconfigured group produces no callback or `next()`, a configured `/reset` calls reset only, and a configured normal message calls count/forward flow.
+  Verify an unconfigured group produces no reset/count/forward callback, a configured `/reset` calls reset only, and a configured normal message calls count/forward flow. Verify target-bot header text in an `output.txt` group reaches the main handler.
 
 - [x] **Step 3: Inspect the final diff and configuration behavior.**
 
