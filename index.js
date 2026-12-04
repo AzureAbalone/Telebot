@@ -8,6 +8,7 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const { createForwardMiddleware } = require("./forwarder");
+const { registerShutdownHandlers } = require("./shutdown");
 
 const pino = require("pino");
 
@@ -63,8 +64,42 @@ function preview(text, maxLen) {
   return oneLine.substring(0, maxLen) + "…";
 }
 
+async function replySafely(ctx, payload, options, context) {
+  try {
+    await ctx.reply(payload, options);
+    return true;
+  } catch (err) {
+    logError("⚠️  [Telegram]", `${context}:`, err?.message || err);
+    return false;
+  }
+}
+
+async function runTelegrafWithRecovery() {
+  let retryDelayMs = 5000;
+
+  while (true) {
+    try {
+      await bot.launch({}, () => log("🤖 [Boot]", "Telegraf bot is running..."));
+      log("⚠️  [Boot]", "Telegraf polling stopped; restarting...");
+      retryDelayMs = 5000;
+    } catch (err) {
+      logError("❌ [Boot]", "Telegraf polling stopped:", err?.message || err);
+    }
+
+    const delayMs = retryDelayMs;
+    log("🔄 [Boot]", `Retrying Telegraf polling in ${delayMs / 1000}s`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    retryDelayMs = Math.min(delayMs * 2, 60_000);
+  }
+}
+
 // ─── Config ───────────────────────────────────────────────────────
 const bot = new Telegraf(process.env.BOT_TOKEN);
+
+bot.catch((err, ctx) => {
+  const updateId = ctx?.update?.update_id ?? "unknown";
+  logError("❌ [Telegraf]", `Update ${updateId} failed:`, err?.message || err, err?.stack || "");
+});
 
 const TARGET_BOT_ID = 6218688053;
 const ERROR_CHAT_ID = 5064866550;
@@ -888,19 +923,23 @@ function queueCountReply(ctx, sourceId) {
 bot.use(createForwardMiddleware(bot.telegram, ALLOWED_FORWARD_FROM, log, logError, queueCountReply));
 
 bot.start((ctx) => {
-  ctx.reply(
+  void replySafely(ctx,
     "👋 Xin chào! Bot tự động đọc tin vượt chuẩn và thay 'lo' → 'b'.\n" +
-    "Bot đang chạy ở chế độ tự động."
+    "Bot đang chạy ở chế độ tự động.",
+    undefined,
+    "Failed to reply to /start"
   );
 });
 
 bot.help((ctx) => {
-  ctx.reply(
+  void replySafely(ctx,
     "📖 Bot tự động:\n" +
     "• Đọc tin từ bot vượt chuẩn trong group\n" +
     "• Thay 'lo' → 'b'\n" +
     "• Gửi kết quả về tất cả group trong output.txt\n\n" +
-    "Bạn cũng có thể forward tin nhắn trực tiếp cho bot."
+    "Bạn cũng có thể forward tin nhắn trực tiếp cho bot.",
+    undefined,
+    "Failed to reply to /help"
   );
 });
 
@@ -941,8 +980,9 @@ bot.on("text", async (ctx) => {
     const result = processMessage(text);
     if (result) {
       const html = `<pre>${escapeHtml(result)}</pre>`;
-      ctx.reply(html, { parse_mode: "HTML" });
-      log("📤 [Bot/DM]", `Replied to ${who} | result: ${preview(result)}`);
+      if (await replySafely(ctx, html, { parse_mode: "HTML" }, `Failed to reply to ${who}`)) {
+        log("📤 [Bot/DM]", `Replied to ${who} | result: ${preview(result)}`);
+      }
     } else {
       log("⏭️  [Bot/DM]", `No header found in message from ${who} — skipped`);
     }
@@ -963,8 +1003,9 @@ bot.on("text", async (ctx) => {
     const result = processMessage(text);
     if (result) {
       const html = `<pre>${escapeHtml(result)}</pre>`;
-      ctx.reply(html, { parse_mode: "HTML" });
-      log("📤 [Bot/Group]", `Replied to msg ${msg.message_id} in ${where} | triggered by: ${who} | result: ${preview(result)}`);
+      if (await replySafely(ctx, html, { parse_mode: "HTML" }, `Failed to reply to msg ${msg.message_id} in ${where}`)) {
+        log("📤 [Bot/Group]", `Replied to msg ${msg.message_id} in ${where} | triggered by: ${who} | result: ${preview(result)}`);
+      }
     }
   }
 });
@@ -1076,8 +1117,7 @@ async function startUserbot() {
 async function main() {
   loadChatIds();
 
-  bot.launch();
-  log("🤖 [Boot]", "Telegraf bot is running...");
+  void runTelegrafWithRecovery();
 
   // ─── 409 Conflict Prevention ─────────────────────────────────────
   // Every 15 min, delete any stale webhook to prevent 409 conflicts
@@ -1105,81 +1145,15 @@ async function main() {
   }
 }
 
-main();
-
-// ─── Crash Notification System ───────────────────────────────────
-// Global reference to the GramJS client so crash handlers can send urgent messages
 let _userbotClient = null;
-
-/**
- * Send urgent crash notification to ERROR_CHAT_ID before the process dies.
- * Tries userbot (GramJS) first — more reliable during crashes.
- * Falls back to Telegraf bot API if userbot is unavailable.
- * Waits up to 3 seconds for the message to be delivered.
- */
-async function sendCrashNotification(reason, error) {
-  const timestamp = new Date().toISOString();
-  const errorMsg = error instanceof Error
-    ? `${error.message}\n\n${error.stack || ""}`
-    : String(error || "Unknown error");
-
-  const urgentMessage =
-    `🚨🚨🚨 BOT CRASH — URGENT 🚨🚨🚨\n\n` +
-    `⏰ Time: ${timestamp}\n` +
-    `💀 Reason: ${reason}\n` +
-    `📛 Error: ${errorMsg}\n\n` +
-    `⚠️ Bot is shutting down NOW. Auto-restart should kick in.`;
-
-  const promises = [];
-
-  // Try 1: Send via userbot (GramJS) — works even when Telegraf is dead
-  if (_userbotClient && _userbotClient.connected) {
-    promises.push(
-      _userbotClient.sendMessage(ERROR_CHAT_ID.toString(), { message: urgentMessage })
-        .then(() => log("🚨 [Crash]", "Urgent message sent via userbot"))
-        .catch((e) => logError("❌ [Crash]", "Userbot send failed:", e.message))
-    );
-  }
-
-  // Try 2: Send via Telegraf bot API — backup
-  promises.push(
-    bot.telegram.sendMessage(ERROR_CHAT_ID, urgentMessage)
-      .then(() => log("🚨 [Crash]", "Urgent message sent via Telegraf"))
-      .catch((e) => logError("❌ [Crash]", "Telegraf send failed:", e.message))
-  );
-
-  // Wait up to 3 seconds for at least one message to go through
-  try {
-    await Promise.race([
-      Promise.allSettled(promises),
-      new Promise((resolve) => setTimeout(resolve, 3000)),
-    ]);
-  } catch (_) {
-    // Best effort — don't let notification failure prevent exit
-  }
-}
-
-process.once("SIGINT", async () => {
-  log("⚠️  [SHUTDOWN]", "Received SIGINT — graceful shutdown (no crash notification)");
-  bot.stop("SIGINT");
-  process.exit(0);
+registerShutdownHandlers({
+  bot,
+  errorChatId: ERROR_CHAT_ID,
+  getUserbotClient: () => _userbotClient,
+  log,
+  logError,
 });
 
-process.once("SIGTERM", async () => {
-  log("⚠️  [SHUTDOWN]", "Received SIGTERM — graceful shutdown (no crash notification)");
-  bot.stop("SIGTERM");
-  process.exit(0);
-});
-
-// Catch uncaught errors, send urgent notification, then exit so Render/Docker can auto-restart.
-process.on("uncaughtException", async (err) => {
-  logError("🚨 [CRASH]", "Uncaught exception:", err.message, err.stack);
-  await sendCrashNotification("Uncaught Exception", err);
-  process.exit(1);
-});
-
-process.on("unhandledRejection", async (err) => {
-  logError("🚨 [CRASH]", "Unhandled rejection:", err?.message || err);
-  await sendCrashNotification("Unhandled Promise Rejection", err);
-  process.exit(1);
+void main().catch((err) => {
+  logError("❌ [Boot]", "Startup failed:", err?.message || err, err?.stack || "");
 });
