@@ -62,8 +62,44 @@ function preview(text, maxLen) {
   return oneLine.substring(0, maxLen) + "…";
 }
 
+async function replySafely(ctx, payload, options, context) {
+  try {
+    await ctx.reply(payload, options);
+    return true;
+  } catch (err) {
+    logError("⚠️  [Telegram]", `${context}:`, err?.message || err);
+    return false;
+  }
+}
+
+async function runTelegrafWithRecovery() {
+  let retryDelayMs = 5000;
+
+  while (true) {
+    try {
+      await bot.launch({}, () => log("🤖 [Boot]", "Telegraf bot is running..."));
+      log("⚠️  [Boot]", "Telegraf polling stopped; restarting...");
+      retryDelayMs = 5000;
+    } catch (err) {
+      logError("❌ [Boot]", "Telegraf polling stopped:", err?.message || err);
+    }
+
+    const delayMs = retryDelayMs;
+    log("🔄 [Boot]", `Retrying Telegraf polling in ${delayMs / 1000}s`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    retryDelayMs = Math.min(delayMs * 2, 60_000);
+  }
+}
+
 // ─── Config ───────────────────────────────────────────────────────
 const bot = new Telegraf(process.env.BOT_TOKEN);
+
+// Telegraf rethrows middleware errors by default. Keep one bad update from
+// becoming an unhandled rejection that terminates the process.
+bot.catch((err, ctx) => {
+  const updateId = ctx?.update?.update_id ?? "unknown";
+  logError("❌ [Telegraf]", `Update ${updateId} failed:`, err?.message || err, err?.stack || "");
+});
 
 const TARGET_BOT_ID = 6218688053;
 const ERROR_CHAT_ID = 5064866550;
@@ -887,8 +923,9 @@ bot.on("text", async (ctx) => {
     const result = processMessage(text);
     if (result) {
       const html = `<pre>${escapeHtml(result)}</pre>`;
-      ctx.reply(html, { parse_mode: "HTML" });
-      log("📤 [Bot/DM]", `Replied to ${who} | result: ${preview(result)}`);
+      if (await replySafely(ctx, html, { parse_mode: "HTML" }, `Failed to reply to ${who}`)) {
+        log("📤 [Bot/DM]", `Replied to ${who} | result: ${preview(result)}`);
+      }
     } else {
       log("⏭️  [Bot/DM]", `No header found in message from ${who} — skipped`);
     }
@@ -916,8 +953,9 @@ bot.on("text", async (ctx) => {
     const result = processMessage(text);
     if (result) {
       const html = `<pre>${escapeHtml(result)}</pre>`;
-      ctx.reply(html, { parse_mode: "HTML" });
-      log("📤 [Bot/Group]", `Replied to msg ${msg.message_id} in ${where} | triggered by: ${who} | result: ${preview(result)}`);
+      if (await replySafely(ctx, html, { parse_mode: "HTML" }, `Failed to reply to msg ${msg.message_id} in ${where}`)) {
+        log("📤 [Bot/Group]", `Replied to msg ${msg.message_id} in ${where} | triggered by: ${who} | result: ${preview(result)}`);
+      }
     }
   }
 });
@@ -935,8 +973,7 @@ async function main() {
     logError("⚠️  [Boot]", "Failed to register Telegram commands:", err.message || err);
   }
 
-  bot.launch();
-  log("🤖 [Boot]", "Telegraf bot is running...");
+  void runTelegrafWithRecovery();
 
   // ─── 409 Conflict Prevention ─────────────────────────────────────
   // Every 15 min, delete any stale webhook to prevent 409 conflicts
@@ -978,8 +1015,6 @@ async function main() {
   }
 }
 
-main();
-
 let _userbotClient = null;
 registerShutdownHandlers({
   bot,
@@ -987,4 +1022,8 @@ registerShutdownHandlers({
   getUserbotClient: () => _userbotClient,
   log,
   logError,
+});
+
+void main().catch((err) => {
+  logError("❌ [Boot]", "Startup failed:", err?.message || err, err?.stack || "");
 });
