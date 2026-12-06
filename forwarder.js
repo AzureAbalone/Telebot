@@ -52,6 +52,10 @@ function isQuietTime(message) {
   const vnTime = vietnamTimeForMessage(message);
   const hour = vnTime.getUTCHours();
   const minute = vnTime.getUTCMinutes();
+  const vnDay = vnTime.getUTCDay();
+  if ((vnDay === 0 || vnDay === 4) && hour === 16 && minute >= 12 && minute < 25) {
+    return true;
+  }
   return hour >= 16 && hour <= 18 && minute >= 14 && minute < 24;
 }
 
